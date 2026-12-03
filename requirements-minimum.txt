@@ -15,6 +15,6 @@
 fastmcp==3.4.10
 pydantic==2.13.4
 httpx==0.28.1
-uvicorn==0.52.4
+uvicorn==0.55.0
 # Security floor: parser loops and resource exhaustion, including CVE-2026-119203.
 pypdf==6.21.4
