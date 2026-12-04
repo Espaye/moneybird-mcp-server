@@ -101,6 +101,7 @@ CAPABILITY_SCOPES: tuple[CapabilityScope, ...] = (
             "PATCH /sales_invoices/*/send_invoice",
             "POST /sales_invoices/*/payments",
             "GET /recurring_sales_invoices",
+            "GET /events",
         ),
     ),
     CapabilityScope(

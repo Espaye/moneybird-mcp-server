@@ -289,6 +289,34 @@ _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 _INVALID_PERCENT_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _MAX_API_PATH_LENGTH = 2048
 
+# Pages of one record's events read before giving up on older ones. A record
+# rarely has more than one page (100 events).
+EVENTS_MAX_PAGES = 3
+_LINK_ENTRY = re.compile(r"<([^>]*)>\s*((?:;[^,<]*)*)")
+_REL_NEXT = re.compile(r";\s*rel\s*=\s*\"?([^\";]*)\"?", re.IGNORECASE)
+
+
+def _header_value(headers: Any, name: str) -> str:
+    """Case-insensitive header lookup that also accepts a plain dict."""
+    if headers is None:
+        return ""
+    value = headers.get(name) if hasattr(headers, "get") else None
+    if value is None and hasattr(headers, "items"):
+        for key, candidate in headers.items():
+            if str(key).lower() == name.lower():
+                value = candidate
+                break
+    return str(value or "")
+
+
+def _link_header_next_url(headers: Any) -> str:
+    """Return the ``rel="next"`` URL of an RFC 8288 ``Link`` header, or ''."""
+    for match in _LINK_ENTRY.finditer(_header_value(headers, "Link")):
+        for rel in _REL_NEXT.findall(match.group(2)):
+            if "next" in rel.lower().split():
+                return match.group(1).strip()
+    return ""
+
 # JSON-returning GET routes copied from the vendored Moneybird API snapshot in
 # docs/moneybird_api_paths.json.  Deliberately excluded:
 # - binary download routes (raw_get parses JSON);
@@ -826,7 +854,9 @@ class MoneybirdClient:
         *,
         retry_safe: bool | None = None,
         operation: str | None = None,
+        include_headers: bool = False,
     ) -> Any:
+        """Send one request; with ``include_headers`` return ``(payload, headers)``."""
         method = method.upper()
         if retry_safe is None:
             retry_safe = method in _READ_ONLY_HTTP_METHODS
@@ -884,7 +914,10 @@ class MoneybirdClient:
                         # been accepted, a later refusal no longer proves the
                         # execution as a whole applied nothing.
                         record_applied_write()
-                    return json.loads(payload) if payload else None
+                    decoded = json.loads(payload) if payload else None
+                    if include_headers:
+                        return decoded, response.headers
+                    return decoded
                 if response_status == 429:
                     # Moneybird's window is 5 minutes, but a single retry sleep is
                     # capped at 60s. Silently burning the remaining attempts
@@ -1121,6 +1154,87 @@ class MoneybirdClient:
             "GET",
             f"/{self.administration_id}/sales_invoices/{invoice_id}.json",
         )
+
+    def list_record_events(
+        self,
+        entity_id: str,
+        *,
+        per_page: int = 100,
+        max_pages: int = EVENTS_MAX_PAGES,
+    ) -> dict[str, Any]:
+        """Read one record's events (newest first) from ``GET /events``.
+
+        Moneybird pages this list with a cursor: the next page is only reachable
+        through the ``Link`` header's ``rel="next"`` URL, and the last page has
+        none. A next URL is followed only when it points at this
+        administration's events route on the configured API host and keeps the
+        same record. At most ``max_pages`` requests are sent; ``complete`` is
+        false when older events were left unread. An unknown id gives no events.
+        """
+        entity_id = validate_moneybird_id(entity_id, "entity_id")
+        page_cap = max(1, int(max_pages))
+        path = f"/{self.administration_id}/events.json"
+        query: dict[str, Any] = {
+            "entity_id": entity_id,
+            "per_page": max(1, min(int(per_page), 100)),
+        }
+        events: list[dict[str, Any]] = []
+        requests = 0
+        seen_queries: set[str] = set()
+        complete = False
+        while requests < page_cap:
+            payload, headers = self._request(
+                "GET",
+                f"/{self.administration_id}/events.json",
+                query,
+                include_headers=True,
+            )
+            requests += 1
+            if isinstance(payload, list):
+                events.extend(item for item in payload if isinstance(item, dict))
+            next_url = _link_header_next_url(headers)
+            if not next_url:
+                complete = True
+                break
+            next_query = self._events_next_query(next_url, path, entity_id)
+            fingerprint = urllib.parse.urlencode(sorted(next_query.items()))
+            if fingerprint in seen_queries:
+                # A cursor that points back at a page already read would loop.
+                complete = True
+                break
+            seen_queries.add(fingerprint)
+            query = next_query
+        return {"events": events, "requests": requests, "complete": complete}
+
+    def _events_next_query(
+        self, next_url: str, path: str, entity_id: str
+    ) -> dict[str, Any]:
+        """Validate a ``Link rel="next"`` URL and return its query for ``path``."""
+        base = urllib.parse.urlsplit(self.base_url)
+        target = urllib.parse.urlsplit(next_url)
+        target_path = target.path
+        if not target_path.endswith(".json"):
+            target_path = f"{target_path}.json"
+        if (
+            target.scheme != base.scheme
+            or target.netloc != base.netloc
+            or target.fragment
+            or target_path != f"{base.path}{path}"
+        ):
+            raise MoneybirdError(
+                "Moneybird returned an events page link outside this "
+                "administration's events route; paging stopped."
+            )
+        query: dict[str, Any] = {}
+        for key, value in urllib.parse.parse_qsl(target.query, keep_blank_values=True):
+            query[key] = value
+        if query.get("entity_id", entity_id) != entity_id or "entity_type" in query:
+            raise MoneybirdError(
+                "Moneybird returned an events page link for a different record; "
+                "paging stopped."
+            )
+        query["entity_id"] = entity_id
+        return query
 
     def create_sales_invoice(self, sales_invoice: dict[str, Any]) -> dict[str, Any]:
         return self._request(
