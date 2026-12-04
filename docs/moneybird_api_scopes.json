@@ -658,6 +658,16 @@
     "estimates"
    ]
   },
+  "GET /events": {
+   "mode": "any",
+   "scopes": [
+    "bank",
+    "documents",
+    "estimates",
+    "sales_invoices",
+    "settings"
+   ]
+  },
   "GET /external_sales_invoices": {
    "mode": "all",
    "scopes": [

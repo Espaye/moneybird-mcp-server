@@ -408,27 +408,27 @@ class MoneybirdHelperTests(unittest.TestCase):
         manual = server.classify_sales_invoice_send(
             {
                 "id": "inv-1",
-                "events": [
-                    {"action": "sales_invoice_send_manually", "created_at": "2026-04-24T03:38:29Z"},
-                ],
                 "contact": {"id": "contact-1", "delivery_method": "Manual"},
             },
             "admin-1",
+            events=[
+                {"action": "sales_invoice_send_manually", "created_at": "2026-04-24T03:38:29Z"},
+            ],
         )
         automatic = server.classify_sales_invoice_send(
             {
                 "id": "inv-2",
                 "recurring_sales_invoice_id": "rec-1",
-                "events": [
-                    {
-                        "action": "sales_invoice_state_changed_to_scheduled",
-                        "created_at": "2026-04-24T01:00:00Z",
-                    },
-                    {"action": "sales_invoice_send_email", "created_at": "2026-04-24T03:38:29Z"},
-                ],
                 "contact": {"id": "contact-2", "delivery_method": "Email"},
             },
             "admin-1",
+            events=[
+                {
+                    "action": "sales_invoice_state_changed_to_scheduled",
+                    "created_at": "2026-04-24T01:00:00Z",
+                },
+                {"action": "sales_invoice_send_email", "created_at": "2026-04-24T03:38:29Z"},
+            ],
         )
         self.assertEqual(manual["classification"], "manual")
         self.assertEqual(automatic["classification"], "automatic_email")

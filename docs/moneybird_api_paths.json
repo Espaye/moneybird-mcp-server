@@ -312,6 +312,9 @@
    "GET": "List all estimates",
    "POST": "Creates a new estimate"
   },
+  "/{administration_id}/events": {
+   "GET": "List events"
+  },
   "/{administration_id}/external_sales_invoices/attachment": {
    "POST": "Create external sales invoice from attachment"
   },

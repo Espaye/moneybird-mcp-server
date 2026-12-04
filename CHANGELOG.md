@@ -5,6 +5,19 @@ versioning while allowing pre-1.0 breaking changes.
 
 ## Unreleased
 
+### Changed
+
+- **The invoice send audit reads events from Moneybird's events endpoint.**
+  Moneybird removes the `events` field from sales invoices and other records on
+  2027-01-17. `audit_recent_sales_invoice_send_methods` now reads each sent
+  invoice's events through `GET /events` and skips drafts and scheduled invoices.
+  It stops at the requested rows, after 60 event reads, or when the observed rate
+  budget is down to its reserve; the summary reports the requests made and which
+  bound stopped the scan. `MoneybirdClient.list_record_events` reads one record's
+  events and follows the `Link` header's next page only within the
+  administration's events route. `classify_sales_invoice_send` takes the events
+  as the keyword argument `events` and no longer reads them from the invoice.
+
 ## 0.10.0 — 2026-11-06
 
 ### Added

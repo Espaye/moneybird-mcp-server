@@ -6,7 +6,8 @@ import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
-from .client import MoneybirdClient
+from . import rate_budget
+from .client import EVENTS_MAX_PAGES, MoneybirdClient
 from .config import (
     DOCUMENT_POSTABLE_ACCOUNT_TYPES,
     MERGE_FIELD_LABELS,
@@ -306,16 +307,19 @@ def recurring_sales_invoice_delivery_issue(
 
 
 
-def original_sales_invoice_send_events(invoice: dict[str, Any]) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    for event in invoice.get("events") or []:
+def original_sales_invoice_send_events(
+    events: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """The original-send events among one invoice's events (no reminders or fees)."""
+    selected: list[dict[str, Any]] = []
+    for event in events or []:
         action = str(event.get("action") or "")
         if not action.startswith("sales_invoice_send"):
             continue
         if "reminder" in action or "late_fee" in action:
             continue
-        events.append(event)
-    return events
+        selected.append(event)
+    return selected
 
 
 
@@ -331,10 +335,18 @@ def latest_event(events: list[dict[str, Any]]) -> dict[str, Any] | None:
 def classify_sales_invoice_send(
     invoice: dict[str, Any],
     administration_id: str | None = None,
+    *,
+    events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    send_event = latest_event(original_sales_invoice_send_events(invoice))
+    """Classify how an invoice was sent from its events.
+
+    ``events`` comes from ``MoneybirdClient.list_record_events``: Moneybird no
+    longer embeds them in the invoice record.
+    """
+    events = [event for event in events or [] if isinstance(event, dict)]
+    send_event = latest_event(original_sales_invoice_send_events(events))
     action = str((send_event or {}).get("action") or "")
-    all_actions = {str(event.get("action") or "") for event in invoice.get("events") or []}
+    all_actions = {str(event.get("action") or "") for event in events}
     scheduled = "sales_invoice_state_changed_to_scheduled" in all_actions
     recurring = bool(invoice.get("recurring_sales_invoice_id")) or (
         "sales_invoice_created_based_on_recurring" in all_actions
@@ -376,31 +388,85 @@ def classify_sales_invoice_send(
 
 
 
+# Invoice states that have not been sent yet; their events hold no send action.
+_UNSENT_SALES_INVOICE_STATES = frozenset({"draft", "scheduled"})
+
+
+def sales_invoice_was_sent(invoice: dict[str, Any]) -> bool:
+    """Whether a listed invoice can have a send event worth reading."""
+    if invoice.get("sent_at"):
+        return True
+    state = str(invoice.get("state") or "").strip().lower()
+    return bool(state) and state not in _UNSENT_SALES_INVOICE_STATES
+
+
+
+
 def build_recent_sales_invoice_send_method_audit(
     client: MoneybirdClient,
     *,
     limit: int = 30,
     page_scan_limit: int = 10,
+    max_event_requests: int = 60,
 ) -> dict[str, Any]:
+    """Classify the send method of recently sent invoices.
+
+    Events are read per sent invoice through the events endpoint (one read per
+    invoice, more only for a record with over 100 events). The scan stops at
+    ``limit`` rows, after ``max_event_requests`` event reads, or when the
+    observed rate budget has only its reserve left; the summary says which.
+    """
     rows: list[dict[str, Any]] = []
     safe_limit = max(1, min(limit, 100))
     safe_page_scan_limit = max(1, min(page_scan_limit, 25))
+    safe_event_request_limit = max(1, min(max_event_requests, 120))
+    event_requests = 0
+    listing_requests = 0
+    incomplete_event_reads = 0
+    stopped_by: str | None = None
 
     for page in range(1, safe_page_scan_limit + 1):
         invoices = client.list_sales_invoices(limit=100, page=page, state="all")
+        listing_requests += 1
         if not invoices:
             break
         for invoice in invoices:
-            if not original_sales_invoice_send_events(invoice):
+            if len(rows) >= safe_limit:
+                break
+            if not sales_invoice_was_sent(invoice):
                 continue
-            record = classify_sales_invoice_send(invoice, client.administration_id)
+            invoice_id = str(invoice.get("id") or "")
+            if not invoice_id:
+                continue
+            left = safe_event_request_limit - event_requests
+            if left <= 0:
+                stopped_by = "event_request_limit"
+                break
+            if rate_budget.affordable_batches("general", reserve=10) == 0:
+                stopped_by = "rate_budget"
+                break
+            read = client.list_record_events(
+                invoice_id,
+                max_pages=min(EVENTS_MAX_PAGES, left),
+            )
+            event_requests += int(read.get("requests") or 0)
+            if not read.get("complete", True):
+                incomplete_event_reads += 1
+            events = list(read.get("events") or [])
+            if not original_sales_invoice_send_events(events):
+                continue
+            record = classify_sales_invoice_send(
+                invoice,
+                client.administration_id,
+                events=events,
+            )
             record["url"] = api_url(
                 "sales_invoices",
                 record["sales_invoice_id"],
                 client.administration_id,
             )
             rows.append(record)
-        if len(rows) >= safe_limit:
+        if stopped_by or len(rows) >= safe_limit:
             break
 
     rows.sort(key=lambda item: str(item.get("send_event_at") or ""), reverse=True)
@@ -410,15 +476,28 @@ def build_recent_sales_invoice_send_method_audit(
         classification = str(row.get("classification") or "unknown")
         counts[classification] = counts.get(classification, 0) + 1
 
-    return {
-        "summary": {
-            "requested_limit": limit,
-            "returned_count": len(rows),
-            "page_scan_limit": safe_page_scan_limit,
-            "counts": counts,
-        },
-        "sales_invoices": rows,
+    summary: dict[str, Any] = {
+        "requested_limit": limit,
+        "returned_count": len(rows),
+        "page_scan_limit": safe_page_scan_limit,
+        "counts": counts,
+        "listing_requests": listing_requests,
+        "event_requests": event_requests,
+        "event_request_limit": safe_event_request_limit,
+        "stopped_by": stopped_by,
+        "incomplete_event_reads": incomplete_event_reads,
     }
+    if stopped_by == "event_request_limit":
+        summary["note"] = (
+            f"Stopped after {event_requests} event reads (the limit) with "
+            f"{len(rows)} of {safe_limit} rows; older sent invoices were not checked."
+        )
+    elif stopped_by == "rate_budget":
+        summary["note"] = (
+            "Stopped early to keep a reserve in the Moneybird rate budget; "
+            "older sent invoices were not checked. Retry after the window resets."
+        )
+    return {"summary": summary, "sales_invoices": rows}
 
 
 
